@@ -160,15 +160,15 @@ func main() {
 
 	// AUTODETECTION
 	if len(servers) == 0 {
+		domainDetected := *dnsdomain == ""
+		var detectedCount int
 		// We only need to auto-detect the domain if the server is not supplied
 		if *dnsdomain == "" {
-			log.Println("No server supplied, auto-detecting")
 			*dnsdomain = strings.ToLower(os.Getenv("USERDNSDOMAIN"))
 			if *dnsdomain == "" {
 				// That didn't work, lets try something else
 				f, err := fqdn.FqdnHostname()
 				if err == nil && strings.Contains(f, ".") {
-					log.Print("No USERDNSDOMAIN set - using machines FQDN as basis")
 					*dnsdomain = strings.ToLower(f[strings.Index(f, ".")+1:])
 				}
 			}
@@ -176,23 +176,21 @@ func main() {
 		if *dnsdomain == "" {
 			log.Fatal("Domain auto-detection failed")
 		} else {
-			log.Printf("Auto-detected DNS domain as %v", *dnsdomain)
 			// Auto-detect server
 			cname, dservers, err := net.LookupSRV("", "", "_ldap._tcp.dc._msdcs."+*dnsdomain)
 			if err == nil && cname != "" && len(dservers) != 0 {
 				detectedServers := make([]string, len(dservers))
+				detectedCount = len(dservers)
 				for i, ds := range dservers {
 					detectedServers[i] = strings.TrimRight(ds.Target, ".")
 				}
 
-				log.Printf("Detected %d domain controllers for %v", len(detectedServers), *dnsdomain)
 				if len(detectedServers) == 1 {
 					servers = []string{detectedServers[0]}
 				} else if len(detectedServers) <= *maxservers {
 					// Just add all of them
 					servers = detectedServers
 				} else {
-					log.Printf("Using strategy %v to select up to %v domain controllers", *maxstrategy, *maxservers)
 					switch strings.ToLower(*maxstrategy) {
 					case "fastest":
 						// Find the best performing servers
@@ -278,7 +276,15 @@ func main() {
 				}
 			}
 			if len(servers) > 0 {
-				log.Printf("Using %d domain controllers", len(servers))
+				domainSource := "Domain"
+				if domainDetected {
+					domainSource = "Auto-detected domain"
+				}
+				if detectedCount == len(servers) {
+					log.Printf("%s %s: using %d domain controllers", domainSource, *dnsdomain, len(servers))
+				} else {
+					log.Printf("%s %s: detected %d domain controllers, using %d", domainSource, *dnsdomain, detectedCount, len(servers))
+				}
 			} else {
 				log.Fatal("AD controller auto-detection failed, use '--server' parameter")
 			}
@@ -354,6 +360,24 @@ func main() {
 	var jobs sync.WaitGroup
 	var tasks sync.WaitGroup
 	var checked, found, failed atomic.Int64
+	type connectionFailure struct {
+		count int
+		err   error
+	}
+	var failureMutex sync.Mutex
+	connectionFailures := make(map[string]connectionFailure)
+	var failureCount int
+	var lastFailedServer string
+	recordFailure := func(server string, err error) {
+		failureMutex.Lock()
+		failure := connectionFailures[server]
+		failure.count++
+		failure.err = err
+		connectionFailures[server] = failure
+		failureCount++
+		lastFailedServer = server
+		failureMutex.Unlock()
+	}
 	done := make(chan struct{})
 	var remaining atomic.Int64
 	remaining.Store(int64(*parallel * len(servers)))
@@ -412,7 +436,7 @@ func main() {
 								conn.Close()
 								conn = nil
 							}
-							fmt.Fprintf(os.Stderr, "\nWarning: could not connect to LDAP server %v: %v\n", target, err)
+							recordFailure(target, err)
 						}
 						if conn == nil {
 							if pending {
@@ -456,7 +480,7 @@ func main() {
 						if v, ok := err.(*ldap.Error); ok {
 							if v.ResultCode == 200 {
 								// network error
-								fmt.Fprintln(os.Stderr, "\nLost LDAP connection, reconnecting")
+								recordFailure(server, err)
 								conn.Close()
 								conn = nil
 								continue
@@ -521,7 +545,13 @@ func main() {
 			case <-ticker.C:
 				if color {
 					rate := float64(checked.Load()) / time.Since(start).Seconds()
-					fmt.Fprintf(os.Stderr, "\r\033[36mUsernames checked: %d | Found: %d | %.0f/s | %s\033[0m   ", checked.Load(), found.Load(), rate, time.Since(start).Round(time.Second))
+					failureMutex.Lock()
+					warning := ""
+					if failureCount > 0 {
+						warning = fmt.Sprintf(" | Connection errors: %d (last: %s)", failureCount, lastFailedServer)
+					}
+					failureMutex.Unlock()
+					fmt.Fprintf(os.Stderr, "\r\033[2K\033[36mUsernames checked: %d | Found: %d | %.0f/s | %s%s\033[0m", checked.Load(), found.Load(), rate, time.Since(start).Round(time.Second), warning)
 				}
 			case <-progressDone:
 				return
@@ -597,6 +627,15 @@ func main() {
 	close(progressDone)
 	<-progressStopped
 	fmt.Fprintln(os.Stderr)
+	failedServers := make([]string, 0, len(connectionFailures))
+	for server := range connectionFailures {
+		failedServers = append(failedServers, server)
+	}
+	sort.Strings(failedServers)
+	for _, server := range failedServers {
+		failure := connectionFailures[server]
+		fmt.Fprintf(os.Stderr, "Warning: %s had %d connection errors; last error: %v\n", server, failure.count, failure.err)
+	}
 	if interrupted || checked.Load() != submitted || failed.Load() != 0 {
 		if color {
 			fmt.Fprint(os.Stderr, "\033[33m")
