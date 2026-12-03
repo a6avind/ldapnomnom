@@ -15,11 +15,12 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Showmax/go-fqdn"
 	"github.com/lkarlslund/ldap/v3"
-	"github.com/schollz/progressbar/v3"
+	"golang.org/x/term"
 )
 
 //go:generate go run github.com/dmarkham/enumer -output enums_generated.go -type TLSmode enums.go
@@ -73,6 +74,9 @@ func main() {
 	parallel := flag.Int("parallel", 8, "How many connections per server to run in parallel")
 
 	flag.Parse()
+	if *parallel < 1 || *maxservers < 1 {
+		log.Fatal("parallel and maxservers must be greater than zero")
+	}
 
 	if flag.Arg(0) == "version" {
 		fmt.Printf("LDAP Nom Nom %v\n", Version)
@@ -110,16 +114,18 @@ func main() {
 
 		if *outputname != "" {
 			// Count lines
-			stat, _ := input.Stat()
-			pb := progressbar.DefaultBytes(stat.Size())
-			pb.Describe("Counting lines")
 			buf := make([]byte, 128*1024)
 			lineSep := []byte{'\n'}
 			br := bufio.NewReaderSize(input, 16*1024*1024)
+			var last byte
+			var size int
 			for {
 				c, err := br.Read(buf)
 				pbmax += bytes.Count(buf[:c], lineSep)
-				pb.Add(c)
+				if c > 0 {
+					last = buf[c-1]
+					size += c
+				}
 
 				if err == io.EOF {
 					break
@@ -128,8 +134,13 @@ func main() {
 					log.Fatalf("failed to read from input file: %s", err)
 				}
 			}
-			input.Seek(0, io.SeekStart)
-			pb.Finish()
+			if size > 0 && last != '\n' {
+				pbmax++
+			}
+			if _, err := input.Seek(0, io.SeekStart); err != nil {
+				log.Fatalf("failed to rewind input file: %v", err)
+			}
+			log.Printf("Input lines: %d", pbmax)
 		}
 	} else if *mode == "generate" {
 		for curlength := *minlen; curlength <= *maxlen; curlength++ {
@@ -174,16 +185,14 @@ func main() {
 					detectedServers[i] = strings.TrimRight(ds.Target, ".")
 				}
 
-				log.Printf("Detected %v Domain Controllers for %v", detectedServers, *dnsdomain)
+				log.Printf("Detected %d domain controllers for %v", len(detectedServers), *dnsdomain)
 				if len(detectedServers) == 1 {
-					log.Printf("Only one Domain Controller found, using %v", detectedServers[0])
 					servers = []string{detectedServers[0]}
 				} else if len(detectedServers) <= *maxservers {
 					// Just add all of them
 					servers = detectedServers
-					log.Printf("Using %v as target servers", strings.Join(servers, ", "))
 				} else {
-					log.Printf("Using strategy %v to select %v target servers from %v", *maxstrategy, *maxservers, strings.Join(detectedServers, ", "))
+					log.Printf("Using strategy %v to select up to %v domain controllers", *maxstrategy, *maxservers)
 					switch strings.ToLower(*maxstrategy) {
 					case "fastest":
 						// Find the best performing servers
@@ -222,6 +231,7 @@ func main() {
 									benchWG.Done()
 									return
 								}
+								defer conn.Close()
 
 								var iterations int
 								for time.Since(starttime) < time.Second*2 {
@@ -258,20 +268,17 @@ func main() {
 							servers = append(servers, benchResults[i].server)
 						}
 					case "random":
-						for i := 0; i < *maxservers; i++ {
-							serverindex := rand.Intn(len(detectedServers))
-							if detectedServers[serverindex] != "" {
-								servers = append(servers, detectedServers[serverindex])
-								detectedServers[serverindex] = "" // don't reuse it
-							}
-						}
+						rand.Shuffle(len(detectedServers), func(i, j int) {
+							detectedServers[i], detectedServers[j] = detectedServers[j], detectedServers[i]
+						})
+						servers = append(servers, detectedServers[:*maxservers]...)
 					default:
 						log.Fatalf("Unknown strategy %v", *maxstrategy)
 					}
 				}
 			}
 			if len(servers) > 0 {
-				log.Printf("Using these servers: %v", strings.Join(servers, ", "))
+				log.Printf("Using %d domain controllers", len(servers))
 			} else {
 				log.Fatal("AD controller auto-detection failed, use '--server' parameter")
 			}
@@ -341,109 +348,146 @@ func main() {
 	}
 
 	inputqueue := make(chan string, 128)
+	retryqueue := make(chan string, *parallel*len(servers))
 	outputqueue := make(chan string, 128)
 
-	var connectMutex sync.Mutex
-	var connectError error
-
 	var jobs sync.WaitGroup
+	var tasks sync.WaitGroup
+	var checked, found, failed atomic.Int64
+	done := make(chan struct{})
+	var remaining atomic.Int64
+	remaining.Store(int64(*parallel * len(servers)))
 
 	var throttleTimer *time.Ticker
 	if *throttle > 0 {
 		throttleTimer = time.NewTicker(time.Millisecond * time.Duration(*throttle))
+		defer throttleTimer.Stop()
 	}
 
 	jobs.Add(*parallel * len(servers))
 	for _, server := range servers {
-		for i := 0; i < *parallel; i++ {
+		for range *parallel {
 			go func(server string) {
+				defer jobs.Done()
+				defer func() {
+					if remaining.Add(-1) == 0 {
+						close(done)
+					}
+				}()
 				var requests int
-			reconnectLoop:
+				var conn *ldap.Conn
+				var username string
+				var pending bool
 				for {
-					connectMutex.Lock()
-					if connectError != nil {
-						connectMutex.Unlock()
-						jobs.Done()
-						return
-					}
-
-					var conn *ldap.Conn
-					switch tlsmode {
-					case NoTLS:
-						conn, err = ldap.Dial("tcp", fmt.Sprintf("%s:%d", server, *port))
-					case StartTLS:
-						conn, err = ldap.Dial("tcp", fmt.Sprintf("%s:%d", server, *port))
-						if err == nil {
-							err = conn.StartTLS(&tls.Config{ServerName: server})
-						}
-					case TLS:
-						config := &tls.Config{
-							ServerName:         server,
-							InsecureSkipVerify: *ignoreCert,
-						}
-						conn, err = ldap.DialTLS("tcp", fmt.Sprintf("%s:%d", server, *port), config)
-					}
-
-					if err != nil {
-						log.Printf("Problem connecting to LDAP %v server: %v", server, err)
-						connectError = err
-						jobs.Done()
-						connectMutex.Unlock()
-						return
-					}
-
-					connectMutex.Unlock()
-
-					for username := range inputqueue {
-						// do throttling if needed
-						if throttleTimer != nil {
-							<-throttleTimer.C
-						}
-
-						request := ldap.NewSearchRequest(
-							"", // The base dn to search
-							ldap.ScopeBaseObject, ldap.NeverDerefAliases, 0, 0, false,
-							fmt.Sprintf("(&(NtVer=\x06\x00\x00\x00)(AAC=\x10\x00\x00\x00)(User="+username+"))"), // The filter to apply
-							[]string{"NetLogon"}, // A list attributes to retrieve
-							nil,
-						)
-						response, err := conn.Search(request)
-						if err != nil {
-							if v, ok := err.(*ldap.Error); ok {
-								if v.ResultCode == 201 {
-									continue
-								} else if v.ResultCode == 200 {
-									// network error
-									log.Print("lost LDAP connection, reconnecting\n")
-									conn.Close()
-									continue reconnectLoop
+					if conn == nil {
+						// Try the original server first, then the other DCs.
+						for n := range len(servers) {
+							target := servers[n]
+							if n == 0 {
+								target = server
+							} else if target == server {
+								target = servers[0]
+							}
+							var err error
+							switch tlsmode {
+							case NoTLS:
+								conn, err = ldap.Dial("tcp", fmt.Sprintf("%s:%d", target, *port))
+							case StartTLS:
+								conn, err = ldap.Dial("tcp", fmt.Sprintf("%s:%d", target, *port))
+								if err == nil {
+									err = conn.StartTLS(&tls.Config{ServerName: target})
 								}
-								log.Printf("failed to execute search request: %v\n", err)
+							case TLS:
+								config := &tls.Config{
+									ServerName:         target,
+									InsecureSkipVerify: *ignoreCert,
+								}
+								conn, err = ldap.DialTLS("tcp", fmt.Sprintf("%s:%d", target, *port), config)
+							}
+							if err == nil {
+								server = target
+								break
+							}
+							if conn != nil {
+								conn.Close()
+								conn = nil
+							}
+							fmt.Fprintf(os.Stderr, "\nWarning: could not connect to LDAP server %v: %v\n", target, err)
+						}
+						if conn == nil {
+							if pending {
+								retryqueue <- username
+							}
+							return
+						}
+						requests = 0
+					}
+
+					if !pending {
+						var ok bool
+						select {
+						case username = <-retryqueue:
+						case username, ok = <-inputqueue:
+							if !ok {
+								select {
+								case username = <-retryqueue:
+								default:
+									conn.Close()
+									return
+								}
+							}
+						}
+						pending = true
+					}
+					// do throttling if needed
+					if throttleTimer != nil {
+						<-throttleTimer.C
+					}
+
+					request := ldap.NewSearchRequest(
+						"", // The base dn to search
+						ldap.ScopeBaseObject, ldap.NeverDerefAliases, 0, 0, false,
+						"(&(NtVer=\x06\x00\x00\x00)(AAC=\x10\x00\x00\x00)(User="+username+"))", // The filter to apply
+						[]string{"NetLogon"}, // A list attributes to retrieve
+						nil,
+					)
+					response, err := conn.Search(request)
+					if err != nil {
+						if v, ok := err.(*ldap.Error); ok {
+							if v.ResultCode == 200 {
+								// network error
+								fmt.Fprintln(os.Stderr, "\nLost LDAP connection, reconnecting")
+								conn.Close()
+								conn = nil
 								continue
 							}
 						}
+						log.Printf("failed to execute search request: %v\n", err)
+						failed.Add(1)
+						tasks.Done()
+						pending = false
+						continue
+					}
 
-						// Did we catch something?
-						if len(response.Entries) > 0 && len(response.Entries[0].Attributes) > 0 && len(response.Entries[0].Attributes[0].ByteValues) > 0 {
-							res := response.Entries[0].Attributes[0].ByteValues[0]
-							if len(res) > 2 && res[0] == 0x17 && res[1] == 00 {
-								outputqueue <- username
-							}
-						}
-
-						// Should we start a new connection to avoid detection
-						requests++
-						if *maxrequests != 0 && requests == *maxrequests {
-							requests = 0
-							conn.Close()
-							continue reconnectLoop
+					// Did we catch something?
+					if len(response.Entries) > 0 && len(response.Entries[0].Attributes) > 0 && len(response.Entries[0].Attributes[0].ByteValues) > 0 {
+						res := response.Entries[0].Attributes[0].ByteValues[0]
+						if len(res) > 2 && res[0] == 0x17 && res[1] == 00 {
+							outputqueue <- username
 						}
 					}
-					// No more input in channel, bye bye from this worker
-					break
-				}
+					checked.Add(1)
+					tasks.Done()
+					pending = false
 
-				jobs.Done()
+					// Should we start a new connection to avoid detection
+					requests++
+					if *maxrequests != 0 && requests == *maxrequests {
+						requests = 0
+						conn.Close()
+						conn = nil
+					}
+				}
 			}(server)
 		}
 	}
@@ -455,55 +499,116 @@ func main() {
 	go func() {
 		for username := range outputqueue {
 			lcasename := strings.ToLower(username)
-			if _, found := dedupnames[lcasename]; !found {
+			if _, exists := dedupnames[lcasename]; !exists {
 				fmt.Fprintln(output, username)
 				dedupnames[lcasename] = struct{}{}
+				found.Add(1)
 			}
 		}
 		outputWG.Done()
 	}()
 
-	var pb *progressbar.ProgressBar
-	if *outputname != "" && pbmax != 0 {
-		pb = progressbar.NewOptions(pbmax,
-			progressbar.OptionSetDescription("Usernames nom'ed"),
-			progressbar.OptionShowIts(),
-		)
-	}
+	start := time.Now()
+	color := term.IsTerminal(int(os.Stderr.Fd()))
+	progressDone := make(chan struct{})
+	progressStopped := make(chan struct{})
+	go func() {
+		defer close(progressStopped)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				if color {
+					rate := float64(checked.Load()) / time.Since(start).Seconds()
+					fmt.Fprintf(os.Stderr, "\r\033[36mUsernames checked: %d | Found: %d | %.0f/s | %s\033[0m   ", checked.Load(), found.Load(), rate, time.Since(start).Round(time.Second))
+				}
+			case <-progressDone:
+				return
+			}
+		}
+	}()
 
-	var line int
+	var submitted int64
+	var interrupted bool
+	enqueue := func(username string) bool {
+		tasks.Add(1)
+		select {
+		case inputqueue <- username:
+			submitted++
+			return true
+		case <-done:
+			tasks.Done()
+			interrupted = true
+			return false
+		}
+	}
 	switch *mode {
 	case "static":
 		for names.Scan() {
-			if pb != nil && line%500 == 0 {
-				pb.Set(line)
-			}
-
 			username := names.Text()
 			if username != "" {
 				if strings.ContainsAny(username, `"/\:;|=,+*?<>`) {
 					continue
 				}
-				inputqueue <- username
+				if !enqueue(username) {
+					break
+				}
 			}
-			line++
+		}
+		if err := names.Err(); err != nil {
+			log.Printf("Error reading input: %v", err)
+			failed.Add(1)
 		}
 	case "generate":
+	generateLoop:
 		for curlength := *minlen; curlength <= *maxlen; curlength++ {
 			sg := NewStringGen(*charset, curlength)
 			for sg.Next() {
-				inputqueue <- sg.String()
-				line++
-
-				if pb != nil && line%500 == 0 {
-					pb.Set(line)
+				if !enqueue(sg.String()) {
+					break generateLoop
 				}
 			}
 		}
 	}
-	close(inputqueue)
+	tasksFinished := make(chan struct{})
+	go func() {
+		tasks.Wait()
+		close(tasksFinished)
+	}()
+	select {
+	case <-tasksFinished:
+		close(inputqueue)
+	case <-done:
+		close(inputqueue)
+		close(retryqueue)
+		for range inputqueue {
+			tasks.Done()
+		}
+		for range retryqueue {
+			tasks.Done()
+		}
+		<-tasksFinished
+	}
 
 	jobs.Wait()
 	close(outputqueue)
 	outputWG.Wait()
+	close(progressDone)
+	<-progressStopped
+	fmt.Fprintln(os.Stderr)
+	if interrupted || checked.Load() != submitted || failed.Load() != 0 {
+		if color {
+			fmt.Fprint(os.Stderr, "\033[33m")
+		}
+		fmt.Fprintf(os.Stderr, "Scan incomplete: %d checked | Found: %d\n", checked.Load(), found.Load())
+	} else {
+		if color {
+			fmt.Fprint(os.Stderr, "\033[32m")
+		}
+		fmt.Fprintf(os.Stderr, "Scan complete: %d checked | Found: %d\n", checked.Load(), found.Load())
+	}
+	if color {
+		fmt.Fprint(os.Stderr, "\033[0m")
+	}
 }

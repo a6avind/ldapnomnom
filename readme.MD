@@ -19,7 +19,7 @@ Looks for enabled normal user accounts. No Windows audit logs generated. High sp
 ### Download auto built binaries from [releases](https://github.com/lkarlslund/ldapnomnom/releases) or build and install with this Go command
 
 ```go
-go install github.com/lkarlslund/ldapnomnom@latest
+go install github.com/a6avind/ldapnomnom@latest
 ```
 
 ### Usage
