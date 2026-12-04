@@ -45,11 +45,13 @@ const banner = ` __    ____  _____ _____
 |  |__|  |  |     |   __|   | . |     |   | . |     |
 |_____|____/|__|__|__|  |_|_|___|_|_|_|_|_|___|_|_|_|`
 
-var Version string
+var Version = "1.5.2"
 
 func main() {
-	server := flag.String("server", "", "Comma separated list of DCs to connect to, use IP or full hostname - will try autodection if not supplied")
-	dnsdomain := flag.String("dnsdomain", "", "Domain to connect to in DNS suffix format - will try autodection if not supplied")
+	version := flag.Bool("version", false, "Show version and exit")
+	verbose := flag.Bool("verbose", false, "Show the latest unique username found")
+	server := flag.String("server", "", "Comma-separated DC IPs or hostnames; auto-detected if not supplied")
+	dnsdomain := flag.String("dnsdomain", "", "DNS domain for DC discovery; auto-detected if not supplied")
 	port := flag.Int("port", 389, "LDAP port to connect to (389 or 636 typical)")
 	tlsmodeString := flag.String("tlsmode", "NoTLS", "Transport mode (TLS, StartTLS, NoTLS)")
 	ignoreCert := flag.Bool("ignorecert", true, "Disable certificate checks")
@@ -60,31 +62,34 @@ func main() {
 	dumpDSE := flag.Bool("dump", false, "Just dump the rootDSE, no bruteforcing")
 
 	// bruteforce usernames
-	mode := flag.String("mode", "static", "password generator (static: read from file/stdin | generate: bruteforce len/charset)")
+	mode := flag.String("mode", "static", "Username source: static (file/stdin) or generate (length/charset)")
 	minlen := flag.Int("minlength", 1, "Minimum length of generated usernames")
 	maxlen := flag.Int("maxlength", 5, "Maximum length of generated usernames")
 	charset := flag.String("charset", "abcdefghijklmnopqrstuvwxyz0123456789.@", "Characters to use in bruteforcing")
 
 	// evasive maneuvers
-	throttle := flag.Int("throttle", 0, "Only do a request every N ms, 0 to disable")
+	throttle := flag.Int("throttle", 0, "Global delay between requests in milliseconds; 0 disables throttling")
 	maxrequests := flag.Int("maxrequests", 0, "Disconnect and reconnect a connection after n requests, 0 to disable")
 
 	maxservers := flag.Int("maxservers", 8, "Maximum amount of servers to run in parallel")
 	maxstrategy := flag.String("maxstrategy", "fastest", "How to select servers if more are found than wanted (fastest, random)")
 	parallel := flag.Int("parallel", 8, "How many connections per server to run in parallel")
 
+	flag.Usage = func() {
+		fmt.Fprintf(flag.CommandLine.Output(), "LDAP Nom Nom %s\n\nUsage of %s:\n", Version, os.Args[0])
+		flag.PrintDefaults()
+	}
 	flag.Parse()
+	if *version || flag.Arg(0) == "version" {
+		fmt.Printf("LDAP Nom Nom %s\n", Version)
+		return
+	}
 	if *parallel < 1 || *maxservers < 1 {
 		log.Fatal("parallel and maxservers must be greater than zero")
 	}
 
-	if flag.Arg(0) == "version" {
-		fmt.Printf("LDAP Nom Nom %v\n", Version)
-		os.Exit(0)
-	}
-
 	fmt.Println(banner)
-	fmt.Printf("%v\n", Version)
+	fmt.Printf("Version: %s\n", Version)
 	fmt.Println()
 	fmt.Println("IN  SPACE  NO  ONE  CAN  HEAR  YOU  NOM  NOM  USERNAMES")
 	fmt.Println()
@@ -518,6 +523,9 @@ func main() {
 
 	var outputWG sync.WaitGroup
 	dedupnames := make(map[string]struct{})
+	color := term.IsTerminal(int(os.Stderr.Fd()))
+	var lastMatchMutex sync.Mutex
+	var lastMatch string
 	outputWG.Add(1)
 
 	go func() {
@@ -527,13 +535,20 @@ func main() {
 				fmt.Fprintln(output, username)
 				dedupnames[lcasename] = struct{}{}
 				found.Add(1)
+				if *verbose {
+					lastMatchMutex.Lock()
+					lastMatch = username
+					lastMatchMutex.Unlock()
+					if !color {
+						fmt.Fprintf(os.Stderr, "Found: %q\n", username)
+					}
+				}
 			}
 		}
 		outputWG.Done()
 	}()
 
 	start := time.Now()
-	color := term.IsTerminal(int(os.Stderr.Fd()))
 	progressDone := make(chan struct{})
 	progressStopped := make(chan struct{})
 	go func() {
@@ -545,13 +560,21 @@ func main() {
 			case <-ticker.C:
 				if color {
 					rate := float64(checked.Load()) / time.Since(start).Seconds()
+					match := ""
+					if *verbose {
+						lastMatchMutex.Lock()
+						if lastMatch != "" {
+							match = fmt.Sprintf(" | Last: %q", lastMatch)
+						}
+						lastMatchMutex.Unlock()
+					}
 					failureMutex.Lock()
 					warning := ""
 					if failureCount > 0 {
 						warning = fmt.Sprintf(" | Connection errors: %d (last: %s)", failureCount, lastFailedServer)
 					}
 					failureMutex.Unlock()
-					fmt.Fprintf(os.Stderr, "\r\033[2K\033[36mUsernames checked: %d | Found: %d | %.0f/s | %s%s\033[0m", checked.Load(), found.Load(), rate, time.Since(start).Round(time.Second), warning)
+					fmt.Fprintf(os.Stderr, "\r\033[2K\033[36mUsernames checked: %d | Found: %d%s | %.0f/s | %s%s\033[0m", checked.Load(), found.Load(), match, rate, time.Since(start).Round(time.Second), warning)
 				}
 			case <-progressDone:
 				return
@@ -627,16 +650,16 @@ func main() {
 	close(progressDone)
 	<-progressStopped
 	fmt.Fprintln(os.Stderr)
-	failedServers := make([]string, 0, len(connectionFailures))
-	for server := range connectionFailures {
-		failedServers = append(failedServers, server)
-	}
-	sort.Strings(failedServers)
-	for _, server := range failedServers {
-		failure := connectionFailures[server]
-		fmt.Fprintf(os.Stderr, "Warning: %s had %d connection errors; last error: %v\n", server, failure.count, failure.err)
-	}
 	if interrupted || checked.Load() != submitted || failed.Load() != 0 {
+		failedServers := make([]string, 0, len(connectionFailures))
+		for server := range connectionFailures {
+			failedServers = append(failedServers, server)
+		}
+		sort.Strings(failedServers)
+		for _, server := range failedServers {
+			failure := connectionFailures[server]
+			fmt.Fprintf(os.Stderr, "Warning: %s had %d connection errors; last error: %v\n", server, failure.count, failure.err)
+		}
 		if color {
 			fmt.Fprint(os.Stderr, "\033[33m")
 		}

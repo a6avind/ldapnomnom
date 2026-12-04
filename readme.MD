@@ -16,25 +16,63 @@ Looks for enabled normal user accounts. No Windows audit logs generated. High sp
 - Evasive maneuvers: Use --throttle 20 for a 20ms delay between each request (slows everything down to a crawl)
 - Evasive maneuvers: Use --maxrequests 1000 to close connection and reconnect after 1000 requests in each connection (try to avoid detection based on traffic volume)
 
-### Download auto built binaries from [releases](https://github.com/lkarlslund/ldapnomnom/releases) or build and install with this Go command
+## Usage
+
+### Installation
+
+Download auto built binaries from [releases](https://github.com/lkarlslund/ldapnomnom/releases) or build and install with this Go command:
 
 ```go
-go install github.com/a6avind/ldapnomnom@latest
+go install github.com/lkarlslund/ldapnomnom@latest
 ```
 
-### Usage
+### Command syntax
 
 ```bash
-ldapnomnom [--server dc1.domain.suffix[,dc2.domain.suffix] | --dnsdomain domain.suffix] [--port number] [--tlsmode notls|tls|starttls] [--input filename] [--output filename] [--parallel number-of-connections] [--maxservers number-of-servers] [--maxstrategy fastest|random] [--throttle n] [--maxrequests n]
+ldapnomnom -h
+
+Usage of ldapnomnom:
+  -charset string
+        Characters to use in bruteforcing (default "abcdefghijklmnopqrstuvwxyz0123456789.@")
+  -dnsdomain string
+        DNS domain for DC discovery; auto-detected if not supplied
+  -dump
+        Just dump the rootDSE, no bruteforcing
+  -ignorecert
+        Disable certificate checks (default true)
+  -input string
+        File to read usernames from, uses stdin if not supplied
+  -maxlength int
+        Maximum length of generated usernames (default 5)
+  -maxrequests int
+        Disconnect and reconnect a connection after n requests, 0 to disable
+  -maxservers int
+        Maximum amount of servers to run in parallel (default 8)
+  -maxstrategy string
+        How to select servers if more are found than wanted (fastest, random) (default "fastest")
+  -minlength int
+        Minimum length of generated usernames (default 1)
+  -mode string
+        Username source: static (file/stdin) or generate (length/charset) (default "static")
+  -output string
+        File to write detected usernames to, uses stdout if not supplied
+  -parallel int
+        How many connections per server to run in parallel (default 8)
+  -port int
+        LDAP port to connect to (389 or 636 typical) (default 389)
+  -server string
+        Comma-separated DC IPs or hostnames; auto-detected if not supplied
+  -throttle int
+        Global delay between requests in milliseconds; 0 disables throttling
+  -tlsmode string
+        Transport mode (TLS, StartTLS, NoTLS) (default "NoTLS")
+  -verbose
+        Show the latest unique username found
+  -version
+        Show version and exit
 ```
 
-### Show version
-
-```bash
-ldapnomnom version
-```
-
-### Bruteforcing examples
+### Examples
 
 Connect to up to 32 servers from contoso.local with 16 connections to each - FAAAAAAAST
 ```bash
@@ -48,11 +86,7 @@ ldapnomnom --input 10m_usernames.txt --output results.txt --server 192.168.0.11 
 
 Look for username lists to feed into this elsewhere - for instance the 10M list from [here](https://github.com/danielmiessler/SecLists/tree/master/Usernames)
 
-### Extract rootDSE attributes
-
-You can also use LDAP Nom Nom to dump attributes from the rootDSE object, by adding the "--dump" option.
-
-Connect to all servers you can find, and output all readable attributes to JSON:
+Dump readable rootDSE attributes from discovered servers to JSON:
 ```bash
 ldapnomnom --output rootDSEs.json --dump
 ```
