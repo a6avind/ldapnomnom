@@ -8,7 +8,9 @@ Looks for enabled normal user accounts. No Windows audit logs generated. High sp
 
 ![Highspeed bruteforcing using generated usernames](bruteforce-50k.png)
 
-- Tries to autodetect DC from environment variables on domain joined machines or falls back to machine hostname FQDN DNS suffix
+- Auto-detects the domain from `USERDNSDOMAIN`, DNS search domains in `/etc/resolv.conf`, or the hostname FQDN suffix, validating candidates with AD DNS SRV records.
+- Requires confirmation before using an auto-detected domain (defaults to No).
+- Resolves and displays the IP addresses of selected domain controllers; connections still use the controller hostnames
 - Reads usernames to test from stdin (default) or file
 - Outputs to stdout (default) or file
 - Parallelized, multiple connections to multiple servers (defaults to 8 servers, 8 connections per server)
@@ -34,6 +36,10 @@ ldapnomnom -h
 Usage of ldapnomnom:
   -charset string
         Characters to use in bruteforcing (default "abcdefghijklmnopqrstuvwxyz0123456789.@")
+  -discover-format
+        Stop after finding a sample of usernames for format review
+  -discovery-hits int
+        Number of unique usernames to find in format discovery mode (default 5)
   -dnsdomain string
         DNS domain for DC discovery; auto-detected if not supplied
   -dump
@@ -85,6 +91,14 @@ ldapnomnom --input 10m_usernames.txt --output results.txt --server 192.168.0.11 
 ```
 
 Look for username lists to feed into this elsewhere - for instance the 10M list from [here](https://github.com/danielmiessler/SecLists/tree/master/Usernames)
+
+Stop after finding five unique usernames in a mixed wordlist:
+```bash
+ldapnomnom --discover-format --input usernames.txt --server 192.168.0.11
+```
+Discovery checks candidates one at a time so it can stop at the requested number of hits.
+The input order is preserved. A mixed wordlist alone cannot establish the format of the usernames found.
+Review the results to assess whether they suggest a naming convention.
 
 Dump readable rootDSE attributes from discovered servers to JSON:
 ```bash

@@ -58,6 +58,8 @@ func main() {
 
 	inputname := flag.String("input", "", "File to read usernames from, uses stdin if not supplied")
 	outputname := flag.String("output", "", "File to write detected usernames to, uses stdout if not supplied")
+	discoverFormat := flag.Bool("discover-format", false, "Stop after finding a sample of usernames for format review")
+	discoveryHits := flag.Int("discovery-hits", 5, "Number of unique usernames to find in format discovery mode")
 
 	dumpDSE := flag.Bool("dump", false, "Just dump the rootDSE, no bruteforcing")
 
@@ -86,6 +88,9 @@ func main() {
 	}
 	if *parallel < 1 || *maxservers < 1 {
 		log.Fatal("parallel and maxservers must be greater than zero")
+	}
+	if *discoverFormat && (*mode != "static" || *discoveryHits < 1) {
+		log.Fatal("format discovery requires static mode and discovery-hits greater than zero")
 	}
 
 	fmt.Println(banner)
@@ -167,23 +172,81 @@ func main() {
 	if len(servers) == 0 {
 		domainDetected := *dnsdomain == ""
 		var detectedCount int
+		var dservers []*net.SRV
 		// We only need to auto-detect the domain if the server is not supplied
 		if *dnsdomain == "" {
-			*dnsdomain = strings.ToLower(os.Getenv("USERDNSDOMAIN"))
-			if *dnsdomain == "" {
-				// That didn't work, lets try something else
-				f, err := fqdn.FqdnHostname()
-				if err == nil && strings.Contains(f, ".") {
-					*dnsdomain = strings.ToLower(f[strings.Index(f, ".")+1:])
+			var candidates []string
+			seen := make(map[string]bool)
+			addCandidate := func(domain string) {
+				domain = strings.ToLower(strings.Trim(strings.TrimSpace(domain), "."))
+				if domain != "" && !seen[domain] {
+					seen[domain] = true
+					candidates = append(candidates, domain)
+				}
+			}
+			addCandidate(os.Getenv("USERDNSDOMAIN"))
+			if f, err := os.Open("/etc/resolv.conf"); err == nil {
+				scanner := bufio.NewScanner(f)
+				for scanner.Scan() {
+					fields := strings.Fields(scanner.Text())
+					if len(fields) > 1 && (fields[0] == "search" || fields[0] == "domain") {
+						for _, domain := range fields[1:] {
+							if strings.HasPrefix(domain, "#") || strings.HasPrefix(domain, ";") {
+								break
+							}
+							addCandidate(domain)
+						}
+					}
+				}
+				if err := scanner.Err(); err != nil {
+					log.Printf("Could not read DNS search domains: %v", err)
+				}
+				f.Close()
+			}
+			if f, err := fqdn.FqdnHostname(); err == nil && strings.Contains(f, ".") {
+				addCandidate(f[strings.Index(f, ".")+1:])
+			}
+			var validated []string
+			for _, candidate := range candidates {
+				_, records, err := net.LookupSRV("", "", "_ldap._tcp.dc._msdcs."+candidate)
+				if err == nil && len(records) > 0 {
+					validated = append(validated, candidate)
+					dservers = records
+				}
+			}
+			if len(validated) > 1 {
+				log.Fatalf("Multiple AD domains detected: %s; specify --dnsdomain", strings.Join(validated, ", "))
+			}
+			if len(validated) == 1 {
+				*dnsdomain = validated[0]
+				fmt.Fprintf(os.Stderr, "Use detected AD domain %q? [y/N]: ", *dnsdomain)
+				var answer string
+				// Avoid consuming piped usernames when asking for confirmation.
+				tty := os.Stdin
+				if !term.IsTerminal(int(tty.Fd())) {
+					var err error
+					tty, err = os.Open("/dev/tty")
+					if err != nil {
+						log.Fatal("Cannot confirm detected domain; specify --dnsdomain or --server")
+					}
+				}
+				_, err = fmt.Fscanln(tty, &answer)
+				if tty != os.Stdin {
+					tty.Close()
+				}
+				if err != nil || (!strings.EqualFold(answer, "y") && !strings.EqualFold(answer, "yes")) {
+					log.Fatal("Domain discovery cancelled; specify --dnsdomain or --server")
 				}
 			}
 		}
 		if *dnsdomain == "" {
-			log.Fatal("Domain auto-detection failed")
+			log.Fatal("Domain auto-detection failed; specify --dnsdomain or --server")
 		} else {
 			// Auto-detect server
-			cname, dservers, err := net.LookupSRV("", "", "_ldap._tcp.dc._msdcs."+*dnsdomain)
-			if err == nil && cname != "" && len(dservers) != 0 {
+			if !domainDetected {
+				_, dservers, err = net.LookupSRV("", "", "_ldap._tcp.dc._msdcs."+*dnsdomain)
+			}
+			if len(dservers) != 0 {
 				detectedServers := make([]string, len(dservers))
 				detectedCount = len(dservers)
 				for i, ds := range dservers {
@@ -300,6 +363,14 @@ func main() {
 	if len(servers) == 0 {
 		log.Fatal("missing AD controller server name - please provide this on commandline")
 	}
+	for _, server := range servers {
+		addresses, err := net.LookupHost(server)
+		if err != nil {
+			log.Printf("Could not resolve controller %s: %v", server, err)
+			continue
+		}
+		log.Printf("Controller %s: %s", server, strings.Join(addresses, ", "))
+	}
 
 	if *dumpDSE {
 		type response struct {
@@ -361,6 +432,10 @@ func main() {
 	inputqueue := make(chan string, 128)
 	retryqueue := make(chan string, *parallel*len(servers))
 	outputqueue := make(chan string, 128)
+	// Discovery submits one candidate at a time. Acknowledge output before
+	// signaling completion so the producer sees the updated unique-hit count.
+	discoveryAck := make(chan struct{})
+	discoveryCompleted := make(chan struct{}, 1)
 
 	var jobs sync.WaitGroup
 	var tasks sync.WaitGroup
@@ -495,6 +570,9 @@ func main() {
 						failed.Add(1)
 						tasks.Done()
 						pending = false
+						if *discoverFormat {
+							discoveryCompleted <- struct{}{}
+						}
 						continue
 					}
 
@@ -503,11 +581,17 @@ func main() {
 						res := response.Entries[0].Attributes[0].ByteValues[0]
 						if len(res) > 2 && res[0] == 0x17 && res[1] == 00 {
 							outputqueue <- username
+							if *discoverFormat {
+								<-discoveryAck
+							}
 						}
 					}
 					checked.Add(1)
 					tasks.Done()
 					pending = false
+					if *discoverFormat {
+						discoveryCompleted <- struct{}{}
+					}
 
 					// Should we start a new connection to avoid detection
 					requests++
@@ -543,6 +627,9 @@ func main() {
 						fmt.Fprintf(os.Stderr, "Found: %q\n", username)
 					}
 				}
+			}
+			if *discoverFormat {
+				discoveryAck <- struct{}{}
 			}
 		}
 		outputWG.Done()
@@ -598,6 +685,7 @@ func main() {
 	}
 	switch *mode {
 	case "static":
+	staticLoop:
 		for names.Scan() {
 			username := names.Text()
 			if username != "" {
@@ -606,6 +694,17 @@ func main() {
 				}
 				if !enqueue(username) {
 					break
+				}
+				if *discoverFormat {
+					select {
+					case <-discoveryCompleted:
+					case <-done:
+						interrupted = true
+						break staticLoop
+					}
+					if found.Load() >= int64(*discoveryHits) {
+						break
+					}
 				}
 			}
 		}
@@ -650,6 +749,10 @@ func main() {
 	close(progressDone)
 	<-progressStopped
 	fmt.Fprintln(os.Stderr)
+	if *discoverFormat {
+		fmt.Fprintf(os.Stderr, "Discovery: %d unique usernames found (target: %d)\n", found.Load(), *discoveryHits)
+		fmt.Fprintln(os.Stderr, "Username format cannot be determined from a mixed wordlist alone.")
+	}
 	if interrupted || checked.Load() != submitted || failed.Load() != 0 {
 		failedServers := make([]string, 0, len(connectionFailures))
 		for server := range connectionFailures {
