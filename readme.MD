@@ -10,7 +10,7 @@ Looks for enabled normal user accounts. No Windows audit logs generated. High sp
 
 - Auto-detects the domain from `USERDNSDOMAIN`, DNS search domains in `/etc/resolv.conf`, or the hostname FQDN suffix, validating candidates with AD DNS SRV records.
 - Requires confirmation before using an auto-detected domain (defaults to No).
-- Resolves and displays the IP addresses of selected domain controllers; connections still use the controller hostnames
+- With `--verbose`, resolves and displays the IP addresses of selected domain controllers; connections still use the controller hostnames
 - Reads usernames to test from stdin (default) or file
 - Outputs to stdout (default) or file
 - Parallelized, multiple connections to multiple servers (defaults to 8 servers, 8 connections per server)

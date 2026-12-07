@@ -363,13 +363,15 @@ func main() {
 	if len(servers) == 0 {
 		log.Fatal("missing AD controller server name - please provide this on commandline")
 	}
-	for _, server := range servers {
-		addresses, err := net.LookupHost(server)
-		if err != nil {
-			log.Printf("Could not resolve controller %s: %v", server, err)
-			continue
+	if *verbose {
+		for _, server := range servers {
+			addresses, err := net.LookupHost(server)
+			if err != nil {
+				log.Printf("Could not resolve controller %s: %v", server, err)
+				continue
+			}
+			log.Printf("Controller %s: %s", server, strings.Join(addresses, ", "))
 		}
-		log.Printf("Controller %s: %s", server, strings.Join(addresses, ", "))
 	}
 
 	if *dumpDSE {
